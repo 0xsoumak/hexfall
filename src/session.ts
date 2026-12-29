@@ -69,8 +69,16 @@ export const roundTime = () => (performance.now() + clock.offset - clock.startsA
 // --- Other players ---
 
 // We draw others slightly in the past, so there is nearly always a newer
-// position to move towards, even when messages arrive unevenly.
-const REMOTE_DELAY = 0.12
+// position to move towards, even when messages arrive unevenly. The longer
+// messages take to travel, the further back that has to be.
+const BASE_DELAY = 0.12
+let remoteDelay = BASE_DELAY
+
+/** Seconds a message typically takes to the server and back. */
+function typicalRoundTrip() {
+  const sorted = samples.map((s) => s.roundTrip).sort((a, b) => a - b)
+  return (sorted[Math.floor(sorted.length / 2)] ?? 0) / 1000
+}
 const snapshots = new Map<string, PlayerState[]>()
 
 export function addSnapshot(id: string, state: PlayerState) {
@@ -81,7 +89,10 @@ export function addSnapshot(id: string, state: PlayerState) {
 }
 
 export function updateRemoteViews() {
-  const time = roundTime() - REMOTE_DELAY
+  // Adjust gradually, or everyone would visibly hop whenever it changes.
+  const wanted = BASE_DELAY + Math.min(0.3, typicalRoundTrip())
+  remoteDelay += (wanted - remoteDelay) * 0.02
+  const time = roundTime() - remoteDelay
   for (const [id, list] of snapshots) {
     // Find the snapshots either side of `time`, dropping older ones.
     while (list.length > 2 && list[1].t <= time) list.shift()
