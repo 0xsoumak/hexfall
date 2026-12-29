@@ -22,14 +22,14 @@ export function connect(name: string, code: string | null, bots = 0) {
   resetClock()
 
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws'
-  const ws = new WebSocket(`${scheme}://${location.host}/ws`)
+  const ws = new WebSocket(`${scheme}://${location.host}/ws${code ? `?room=${encodeURIComponent(code)}` : ''}`)
   socket = ws
   let pingTimer = 0
 
   ws.onopen = () => {
     ping() // answered before the join, so the clock is ready in time
     pingTimer = window.setInterval(ping, 1000)
-    send({ type: 'join', name, code, bots })
+    send({ type: 'join', name, bots })
   }
   ws.onmessage = (event) => {
     if (socket === ws) receive(JSON.parse(event.data))

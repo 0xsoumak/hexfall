@@ -51,7 +51,7 @@ export type TileUpdate = [key: string, wear: number, fellAt: number | null]
 
 export type ClientMessage =
   | { type: 'ping'; sent: number }
-  | { type: 'join'; name: string; code: string | null; bots: number } // null creates a room
+  | { type: 'join'; name: string; bots: number } // bots only counts for the room's creator
   | { type: 'bots'; count: number }
   | { type: 'start' }
   // tile is the last one touched, and grounded says whether they are still on it.

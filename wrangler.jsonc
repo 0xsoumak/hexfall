@@ -1,0 +1,13 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "hexfall",
+  "main": "server/index.ts",
+  "compatibility_date": "2026-12-01",
+  // The built game is served as static files. Anything else goes to server/index.ts.
+  "assets": { "directory": "./dist" },
+  "durable_objects": {
+    "bindings": [{ "name": "ROOMS", "class_name": "GameRoom" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["GameRoom"] }],
+  "observability": { "enabled": true }
+}

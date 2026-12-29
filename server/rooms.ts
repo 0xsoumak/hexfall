@@ -1,5 +1,3 @@
-import { randomInt } from 'node:crypto'
-import type { WebSocket } from 'ws'
 import {
   HAUNT_COOLDOWN,
   HAUNT_WEAR,
@@ -29,8 +27,8 @@ import { canReach, createStars, dropStar, type Stars } from './stars.ts'
 
 export type Client = {
   socket: WebSocket
-  id: string
-  room: ServerRoom | null
+  id: string // empty until they join
+  lastHeard: number // when any message last arrived
   lastSeen: number // when they last reported a position
   lastEmote: number
   lastHaunt: number
@@ -39,7 +37,7 @@ export type Client = {
 /** What a player last reported, whether a person or a bot. */
 type Footing = { tile: string | null; grounded: boolean; state: PlayerState; slamsLeft: number }
 
-type ServerRoom = Room & {
+export type ServerRoom = Room & {
   clients: Map<string, Client>
   bots: Map<string, { world: World; brain: Brain }> // the ones in this round
   footing: Map<string, Footing>
@@ -57,15 +55,14 @@ const SPAWN_RADIUS = 7
 const EMOTE_COOLDOWN = 400 // ms
 const SILENCE_LIMIT = 5000 // ms without a position before a player is out
 
-const rooms = new Map<string, ServerRoom>()
 let nextId = 1
 
-const now = () => performance.now()
+const now = () => Date.now()
 const roundTime = (room: ServerRoom) => (now() - room.startsAt) / 1000
 const isNumber = (value: unknown): value is number => Number.isFinite(value)
 
 function send(client: Client, message: ServerMessage) {
-  if (client.socket.readyState === client.socket.OPEN) client.socket.send(JSON.stringify(message))
+  if (client.socket.readyState === WebSocket.OPEN) client.socket.send(JSON.stringify(message))
 }
 
 function broadcast(room: ServerRoom, message: ServerMessage, except?: Client) {
@@ -89,13 +86,8 @@ function sendRound(room: ServerRoom, client: Client) {
   send(client, { type: 'round', startsAt, spawns, tiles, stars: room.stars.onFloor.filter((s) => s !== null) })
 }
 
-function createRoom(): ServerRoom {
-  const letters = 'ABCDEFGHJKLMNPQRSTUVWXYZ' // no I or O, they look like digits
-  let code: string
-  do code = Array.from({ length: 4 }, () => letters[randomInt(letters.length)]).join('')
-  while (rooms.has(code))
-
-  const room: ServerRoom = {
+export function createRoom(code: string): ServerRoom {
+  return {
     code,
     hostId: '',
     phase: 'lobby',
@@ -109,8 +101,6 @@ function createRoom(): ServerRoom {
     tiles: new Map(),
     stars: createStars(),
   }
-  rooms.set(code, room)
-  return room
 }
 
 const freeColor = (room: ServerRoom) => COLORS.find((c) => !room.players.some((p) => p.color === c))
@@ -128,20 +118,18 @@ function setBots(room: ServerRoom, count: unknown) {
   }
 }
 
-function join(client: Client, name: unknown, code: unknown, bots: unknown) {
-  if (client.room) return
-  const reject = (message: string) => {
-    send(client, { type: 'error', message })
-    client.socket.close()
-  }
+/** Explain why, then hang up. */
+export function reject(socket: WebSocket, message: string) {
+  socket.send(JSON.stringify({ type: 'error', message } satisfies ServerMessage))
+  socket.close()
+}
 
-  const room = code === null ? createRoom() : rooms.get(String(code).trim().toUpperCase())
-  if (!room) return reject('That room does not exist. Check the code, or create a new room.')
+function join(room: ServerRoom, client: Client, name: unknown, bots: unknown) {
+  if (client.id) return
   const color = freeColor(room)
-  if (!color) return reject('That room is full.')
+  if (!color) return reject(client.socket, 'That room is full.')
 
   client.id = String(nextId++)
-  client.room = room
   room.clients.set(client.id, client)
   room.hostId ||= client.id
   room.players.push({
@@ -156,21 +144,19 @@ function join(client: Client, name: unknown, code: unknown, bots: unknown) {
     total: 0,
   })
 
-  if (code === null) setBots(room, bots)
+  if (room.players.length === 1) setBots(room, bots)
 
   send(client, { type: 'joined', id: client.id })
   if (room.phase !== 'lobby') sendRound(room, client)
   broadcastRoom(room)
 }
 
-export function leave(client: Client) {
-  const room = client.room
-  if (!room) return
-  client.room = null
-  room.clients.delete(client.id)
+export function leave(room: ServerRoom, client: Client) {
+  if (!room.clients.delete(client.id)) return
   room.players = room.players.filter((p) => p.id !== client.id)
   if (room.clients.size === 0) {
-    rooms.delete(room.code)
+    // Someone may still be connecting, so leave it ready for a new host.
+    Object.assign(room, createRoom(room.code))
     return
   }
   if (room.hostId === client.id) room.hostId = [...room.clients.keys()][0]
@@ -347,30 +333,22 @@ function wearTiles(room: ServerRoom, seconds: number) {
   if (worn.size) broadcast(room, { type: 'tiles', tiles: [...worn].map((key) => tileUpdate(room, key)) })
 }
 
-let lastTick = now()
-
 /** Everything the server does by itself while rounds run. */
-export function tick() {
-  const elapsed = (now() - lastTick) / 1000
-  lastTick = now()
-  for (const room of rooms.values()) {
-    if (room.phase !== 'playing' || roundTime(room) < 0) continue
-    moveBots(room)
-    updateStars(room)
-    wearTiles(room, elapsed)
-  }
+export function tick(room: ServerRoom, elapsed: number) {
+  if (room.phase !== 'playing' || roundTime(room) < 0) return
+  moveBots(room)
+  updateStars(room)
+  wearTiles(room, elapsed)
 }
 
 /** Stops a frozen or sleeping browser from keeping a round going forever. */
-export function checkSilentPlayers() {
-  for (const room of rooms.values()) {
-    for (const player of room.players) {
-      if (room.phase !== 'playing' || !player.alive) continue
-      const client = room.clients.get(player.id)
-      if (!client) continue // bots are never silent
-      const lastSeen = Math.max(client.lastSeen, room.startsAt)
-      if (now() - lastSeen > SILENCE_LIMIT) eliminate(room, player)
-    }
+export function checkSilentPlayers(room: ServerRoom) {
+  for (const player of room.players) {
+    if (room.phase !== 'playing' || !player.alive) continue
+    const client = room.clients.get(player.id)
+    if (!client) continue // bots are never silent
+    const lastSeen = Math.max(client.lastSeen, room.startsAt)
+    if (now() - lastSeen > SILENCE_LIMIT) eliminate(room, player)
   }
 }
 
@@ -402,15 +380,13 @@ function haunt(client: Client, room: ServerRoom, player: RoomPlayer | undefined,
   broadcast(room, { type: 'haunted', id: client.id, tile: key })
 }
 
-export function handleMessage(client: Client, message: ClientMessage) {
+export function handleMessage(room: ServerRoom, client: Client, message: ClientMessage) {
   if (message.type === 'ping') {
     if (isNumber(message.sent)) send(client, { type: 'pong', sent: message.sent, now: now() })
     return
   }
-  if (message.type === 'join') return join(client, message.name, message.code, message.bots)
-
-  const room = client.room
-  if (!room) return
+  if (message.type === 'join') return join(room, client, message.name, message.bots)
+  if (!client.id) return
   if (message.type === 'start') return start(client, room)
   if (message.type === 'bots') {
     if (client.id !== room.hostId) return
